@@ -218,17 +218,47 @@ def short_read_tolerance(expected):
     return max(2, int(math.ceil(expected * 0.005)))
 
 
-def expected_frames(container_count, frame_load_cap=0):
-    """Frames the read should produce, or None when the container does not report a count."""
+def seconds_to_frames(seconds, fps):
+    """Whole frames in `seconds` at `fps`; 0 when either is not positive."""
+    if not seconds or seconds <= 0 or not fps or fps <= 0:
+        return 0
+    return round(seconds * fps)
+
+
+def duration_to_frames(seconds, fps):
+    """Frames in a range of `seconds` at `fps`: at least 1 for any positive duration (0 means "to the end"),
+    0 when either is not positive."""
+    if not seconds or seconds <= 0 or not fps or fps <= 0:
+        return 0
+    return max(1, round(seconds * fps))
+
+
+def check_start_in_range(*, skip, container_count, path=""):
+    """Raise before any decoding when the start frame is at or past the container's frame count (when known)."""
+    if container_count is not None and container_count > 0 and skip >= container_count:
+        raise ValueError(f"RelayVSR to file: the start is beyond the end of the video (skip {skip} frames, "
+                         f"{os.path.basename(path) or 'the video'} has {container_count})")
+
+
+def effective_cap(frame_load_cap, duration_frames):
+    """The smaller of the non-zero frame limits; 0 (no limit) when both are 0."""
+    limits = [n for n in (frame_load_cap, duration_frames) if n > 0]
+    return min(limits) if limits else 0
+
+
+def expected_frames(container_count, frame_load_cap=0, skip=0):
+    """Frames the read should produce after skipping `skip` frames, or None when the container does not report a
+    count."""
     if container_count is None or container_count <= 0:
         return None
-    return min(container_count, frame_load_cap) if frame_load_cap > 0 else container_count
+    available = max(container_count - skip, 0)
+    return min(available, frame_load_cap) if frame_load_cap > 0 else available
 
 
-def check_frames_read(*, frames_read, container_count, frame_load_cap=0, path=""):
+def check_frames_read(*, frames_read, container_count, frame_load_cap=0, path="", skip=0):
     """Raise when the decoder stopped clearly before the container's frame count (a truncated or unreadable
     input must never produce a "successful" short video)."""
-    expected = expected_frames(container_count, frame_load_cap)
+    expected = expected_frames(container_count, frame_load_cap, skip=skip)
     if expected is None:
         return
     if frames_read < expected - short_read_tolerance(expected):
@@ -327,12 +357,14 @@ def build_encode_args(*, ffmpeg, width, height, frame_rate, crf, out_path, pix_f
             out_path]
 
 
-def build_mux_args(*, ffmpeg, video_path, source_path, frames, frame_rate, out_path):
+def build_mux_args(*, ffmpeg, video_path, source_path, frames, frame_rate, out_path, audio_offset=0.0):
     """Copy the encoded video and add the source's first audio stream as AAC (VHS h264-mp4 audio_pass), padded with
     silence and cut to the video length (VHS: apad whole_dur = video duration + 1 s, -shortest). `1:a:0?` makes a
-    source without audio produce a video-only file instead of failing."""
+    source without audio produce a video-only file instead of failing. A positive `audio_offset` (seconds) starts
+    the source audio there (input seek), matching video that skipped the source's first frames."""
     min_audio_dur = frames / frame_rate + 1
-    return [ffmpeg, "-v", "error", "-n", "-i", video_path, "-i", source_path,
+    seek = ["-ss", f"{audio_offset}"] if audio_offset > 0 else []
+    return [ffmpeg, "-v", "error", "-n", "-i", video_path, *seek, "-i", source_path,
             "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
             "-c:a", "aac", "-movflags", "use_metadata_tags",
             "-af", f"apad=whole_dur={min_audio_dur}", "-shortest", out_path]
@@ -521,14 +553,15 @@ def encode_stream(writer, byte_batches):
     return writer.frames
 
 
-def finish_with_audio(*, ffmpeg, files, source_path, frames, frame_rate, has_audio, run=subprocess.run):
+def finish_with_audio(*, ffmpeg, files, source_path, frames, frame_rate, has_audio, run=subprocess.run,
+                      audio_offset=0.0):
     """After the video is encoded: mux the source audio (when it has any) into <name>-audio.mp4 and drop the
     video-only file. Returns the final file name. On failure both files are removed and the error re-raised."""
     if not has_audio:
         return files.video_name
     try:
         run_checked(build_mux_args(ffmpeg=ffmpeg, video_path=files.video_path, source_path=source_path, frames=frames,
-                                   frame_rate=frame_rate, out_path=files.audio_path),
+                                   frame_rate=frame_rate, out_path=files.audio_path, audio_offset=audio_offset),
                     "muxing the source audio", run=run)
         if not os.path.isfile(files.audio_path):
             raise RuntimeError(f"RelayVSR to file: audio mux finished but {files.audio_path} is missing")
