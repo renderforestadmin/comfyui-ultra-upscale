@@ -31,9 +31,9 @@ import folder_paths
 
 from .relayvsr_native import RelayVSRUpscaleNative, _sharpen_kernel
 from .relayvsr_stream import (GIB, CrossfadeStream, choose_chunk_len, effective_overlap, OutputFiles, FfmpegWriter, ReadStats, build_encode_args,
-                              check_frames_read, check_frames_written, discover_ffmpeg, encode_stream,
-                              estimate_chunks, expected_frames, finish_with_audio, iter_chunks, probe_has_audio,
-                              ui_preview, vhs_frame_rate)
+                              check_frames_read, check_start_in_range, duration_to_frames, check_frames_written, discover_ffmpeg, encode_stream,
+                              effective_cap, estimate_chunks, expected_frames, finish_with_audio, iter_chunks,
+                              probe_has_audio, seconds_to_frames, ui_preview, vhs_frame_rate)
 
 _FFMPEG = None
 
@@ -47,7 +47,8 @@ def _ffmpeg():
 
 
 class _VideoReader:
-    """VHS cv_frame_generator (force_rate 0, no skip / select) as a pull reader writing into a chunk buffer."""
+    """VHS cv_frame_generator (force_rate 0, no select) as a pull reader writing into a chunk buffer; `skip` drops
+    leading frames for a range upscale."""
 
     def __init__(self, path, chunk_len):
         self.path = path
@@ -76,6 +77,16 @@ class _VideoReader:
         if not ok or frame is None:
             return None  # treated as the end of the stream; the short-read check catches a truncated decode
         return frame
+
+    def skip(self, n):
+        """Read and discard the first `n` frames (the already decoded first frame counts as one). grab() still
+        decodes each frame (only the colour conversion is skipped), so a late start costs decode time."""
+        if n <= 0:
+            return
+        self._first = None
+        for skipped in range(1, n):
+            if not self.cap.grab():
+                raise ValueError(f"RelayVSR to file: cannot skip {n} frames, {self.path} ended after {skipped}")
 
     def put(self, slot, frame):
         if frame.shape[0] != self.height or frame.shape[1] != self.width:
@@ -134,6 +145,10 @@ class RelayVSRUpscaleToFile:
             "optional": {
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": 1000000, "step": 1,
                                            "tooltip": "Upscale only the first N frames. 0 = all."}),
+                "start_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 86400.0, "step": 0.001,
+                                            "tooltip": "Start the upscale this far into the source. 0 = start."}),
+                "duration_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 86400.0, "step": 0.001,
+                                               "tooltip": "Upscale only this long a range. 0 = to the end."}),
             },
         }
 
@@ -150,7 +165,8 @@ class RelayVSRUpscaleToFile:
         return float("nan")
 
     def upscale(self, *, model, vae, video, target_width, target_height, sharpen_radius, sharpen_sigma, sharpen_alpha,
-                chunk_len, chunk_overlap, seed, detail, max_chunk_gb, crf, filename_prefix, frame_load_cap=0):
+                chunk_len, chunk_overlap, seed, detail, max_chunk_gb, crf, filename_prefix, frame_load_cap=0,
+                start_seconds=0.0, duration_seconds=0.0):
         if target_width <= 0 or target_height <= 0 or target_width % 2 or target_height % 2:
             raise ValueError(f"RelayVSR to file: target size must be positive and even, got "
                              f"{target_width}x{target_height}")
@@ -170,11 +186,16 @@ class RelayVSRUpscaleToFile:
             chunk_len, decode_bytes = choose_chunk_len(width=reader.width, height=reader.height, chunk_len=chunk_len,
                                                        max_chunk_gb=max_chunk_gb, scale=scale)
             reader.chunk_len = chunk_len
+            frame_rate = vhs_frame_rate(reader.fps)
+            skip = seconds_to_frames(start_seconds, reader.fps)
+            cap = effective_cap(frame_load_cap, duration_to_frames(duration_seconds, reader.fps))
             print(f"[RelayVSR to file] source {reader.width}x{reader.height} @ {reader.fps:g} fps, "
                   f"{reader.container_frames} frames -> {target_width}x{target_height}: chunk_len {chunk_len} "
                   f"(requested {requested}, x{scale} decode {decode_bytes / GIB:.1f} GiB per chunk, "
-                  f"cap {max_chunk_gb:g} GiB), overlap {effective_overlap(chunk_len, chunk_overlap)}")
-            frame_rate = vhs_frame_rate(reader.fps)
+                  f"cap {max_chunk_gb:g} GiB), overlap {effective_overlap(chunk_len, chunk_overlap)}, "
+                  f"skip {skip}, frames_cap {cap}")
+            check_start_in_range(skip=skip, container_count=reader.container_frames, path=path)
+            reader.skip(skip)
             output_dir = folder_paths.get_output_directory()
             full_output_folder, filename, _, subfolder, _ = folder_paths.get_save_image_path(filename_prefix,
                                                                                                output_dir)
@@ -184,9 +205,10 @@ class RelayVSRUpscaleToFile:
                                       frame_rate=frame_rate, target_width=target_width, target_height=target_height,
                                       sharpen_radius=sharpen_radius, sharpen_sigma=sharpen_sigma,
                                       sharpen_alpha=sharpen_alpha, chunk_len=chunk_len, chunk_overlap=chunk_overlap,
-                                      seed=seed, detail=detail, crf=crf, frame_load_cap=frame_load_cap)
+                                      seed=seed, detail=detail, crf=crf, frame_load_cap=cap, skip=skip)
                 final_name = finish_with_audio(ffmpeg=ffmpeg, files=files, source_path=path, frames=frames,
-                                               frame_rate=frame_rate, has_audio=has_audio)
+                                               frame_rate=frame_rate, has_audio=has_audio,
+                                               audio_offset=skip / frame_rate)
             except BaseException:
                 files.remove()
                 raise
@@ -198,7 +220,7 @@ class RelayVSRUpscaleToFile:
                                            frame_rate=frame_rate)]}}
 
     def _encode(self, *, model, vae, reader, files, ffmpeg, frame_rate, target_width, target_height, sharpen_radius,
-                sharpen_sigma, sharpen_alpha, chunk_len, chunk_overlap, seed, detail, crf, frame_load_cap):
+                sharpen_sigma, sharpen_alpha, chunk_len, chunk_overlap, seed, detail, crf, frame_load_cap, skip=0):
         native = RelayVSRUpscaleNative()
         sharpen = sharpen_radius > 0
         kernel = _sharpen_kernel(sharpen_radius, sharpen_sigma, sharpen_alpha) if sharpen else None
@@ -220,7 +242,7 @@ class RelayVSRUpscaleToFile:
 
         stream = CrossfadeStream(blend, finalize, lambda parts: torch.cat(parts, 0))
         stats = ReadStats()
-        n_est = estimate_chunks(expected_frames(reader.container_frames, frame_load_cap) or chunk_len,
+        n_est = estimate_chunks(expected_frames(reader.container_frames, frame_load_cap, skip=skip) or chunk_len,
                                 chunk_len, chunk_overlap)
         pbar = comfy.utils.ProgressBar(n_est)
         writer = FfmpegWriter(build_encode_args(ffmpeg=ffmpeg, width=target_width, height=target_height,
@@ -260,7 +282,7 @@ class RelayVSRUpscaleToFile:
         check_frames_written(stream.emitted, stats.frames_read)
         check_frames_written(frames, stats.frames_read)
         check_frames_read(frames_read=stats.frames_read, container_count=reader.container_frames,
-                          frame_load_cap=frame_load_cap, path=reader.path)
+                          frame_load_cap=frame_load_cap, path=reader.path, skip=skip)
         return frames
 
     @staticmethod
